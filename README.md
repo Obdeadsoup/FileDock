@@ -390,15 +390,22 @@ go run ./cmd/filedock gui \
 - **双栏功能**：左栏浏览与管理本机目录，右栏支持远程个人文件（面包屑导航、名称/大小搜索、建目录、改名、移动、分享、带确认框删除、`If-Match` 内容替换及 412 冲突提示）与只读的 **Received Shares** 标签页；下载先写临时文件并校验 SHA-256，同名时弹出覆盖/改名/取消选择框；支持普通上传与带进度、会话 ID、中断/恢复的分块断点续传。
 - **手动个人目录同步**：顶部同步栏明确展示固定同步目录 `--local-dir`，提供 **Pull Personal Dir**（复用 `syncclient.Pull`，首次接管空目录、非空未初始化目录拒绝并提示换目录、增量拉取后刷新左栏并显示事件数与游标变化）与 **Push Selected File**（复用 `syncclient.Push`，仅推送 `.filedock/state.json` 已跟踪普通文件、携带强 `ETag`/`If-Match`、成功后保持全局拉取游标不变、冲突时返回 412 并保留本地与远端内容）。
 
-#### 课堂演示流程（HTTPS + 双栏 GUI 手动同步与版本冲突）
+#### 单机课堂验收流程（HTTPS + 落盘加密 + 双栏 GUI 手动同步与版本冲突）
 
-下面步骤可在单机完整复现“本地测试 CA 启动 HTTPS → 登录 → 上传 → 另一端改动 → GUI 增量拉取 → 本地编辑 → GUI 推送 → 触发 412 版本冲突并核对双边保留”：
+下面步骤将**服务端数据**（`$DEMO/data`）、**上传样本**（`$DEMO/samples`）与**GUI 镜像目录**（`$DEMO/mirror`）彻底分离，每次运行生成全新临时目录，并通过 `/tmp/filedock-demo-root` 在不同终端之间复用路径。
 
 ```sh
-# 1. 准备临时目录并生成本地测试 CA 与服务器证书
-DEMO=/tmp/filedock-class-demo
-rm -rf "$DEMO" && mkdir -p "$DEMO/data" "$DEMO/mirror"
-cat > "$DEMO/ca.cnf" <<'EOF'
+# 1. 创建全新临时演示目录，并记录路径供其他终端复用
+DEMO=$(mktemp -d /tmp/filedock-class-demo.XXXXXX)
+printf '%s\n' "$DEMO" > /tmp/filedock-demo-root
+mkdir -p "$DEMO/data" "$DEMO/samples" "$DEMO/mirror" "$DEMO/certs" "$DEMO/secrets"
+echo "DEMO=$DEMO"
+
+# 生成数据目录外的 0600 Tink 落盘加密密钥
+go run ./cmd/filedockd keygen --out "$DEMO/secrets/master.keyset.json"
+
+# 生成本地测试 CA 与服务端证书（SAN 覆盖 localhost 与 127.0.0.1）
+cat > "$DEMO/certs/ca.cnf" <<'EOF'
 [req]
 distinguished_name = dn
 x509_extensions = v3_ca
@@ -410,30 +417,250 @@ basicConstraints = critical,CA:TRUE
 keyUsage = critical,keyCertSign,cRLSign
 subjectKeyIdentifier = hash
 EOF
-openssl req -x509 -newkey rsa:2048 -nodes -keyout "$DEMO/ca.key" -out "$DEMO/ca.pem" -days 1 -config "$DEMO/ca.cnf"
-openssl req -newkey rsa:2048 -nodes -keyout "$DEMO/srv.key" -out "$DEMO/srv.csr" -subj "/CN=localhost"
-printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > "$DEMO/srv.ext"
-openssl x509 -req -in "$DEMO/srv.csr" -CA "$DEMO/ca.pem" -CAkey "$DEMO/ca.key" -CAcreateserial -out "$DEMO/srv.pem" -days 1 -extfile "$DEMO/srv.ext"
+openssl req -x509 -newkey rsa:2048 -nodes \
+  -keyout "$DEMO/certs/ca.key" -out "$DEMO/certs/ca.pem" \
+  -days 1 -config "$DEMO/certs/ca.cnf"
+openssl req -newkey rsa:2048 -nodes \
+  -keyout "$DEMO/certs/srv.key" -out "$DEMO/certs/srv.csr" -subj "/CN=localhost"
+printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > "$DEMO/certs/srv.ext"
+openssl x509 -req -in "$DEMO/certs/srv.csr" \
+  -CA "$DEMO/certs/ca.pem" -CAkey "$DEMO/certs/ca.key" -CAcreateserial \
+  -out "$DEMO/certs/srv.pem" -days 1 -extfile "$DEMO/certs/srv.ext"
+```
 
-# 2. 终端 A：启动 HTTPS 服务端
-FILEDOCK_ADDR=127.0.0.1:8443 FILEDOCK_DATA_DIR="$DEMO/data" \
-  FILEDOCK_TLS_CERT_FILE="$DEMO/srv.pem" FILEDOCK_TLS_KEY_FILE="$DEMO/srv.key" \
-  go run ./cmd/filedockd
+```sh
+# 2. 终端 A：启动 HTTPS + Tink 落盘加密服务端
+DEMO=$(cat /tmp/filedock-demo-root)
+FILEDOCK_ADDR=127.0.0.1:8443 \
+FILEDOCK_DATA_DIR="$DEMO/data" \
+FILEDOCK_TLS_CERT_FILE="$DEMO/certs/srv.pem" \
+FILEDOCK_TLS_KEY_FILE="$DEMO/certs/srv.key" \
+FILEDOCK_ENCRYPTION_KEY_FILE="$DEMO/secrets/master.keyset.json" \
+go run ./cmd/filedockd
+```
 
-# 3. 终端 B：使用独立空目录启动 GUI（加载本地测试 CA）
+```sh
+# 3. 终端 B：使用独立空镜像目录启动双栏 GUI（加载本地测试 CA）
+DEMO=$(cat /tmp/filedock-demo-root)
 go run ./cmd/filedock gui \
   --server https://127.0.0.1:8443 \
   --local-dir "$DEMO/mirror" \
-  --ca-cert "$DEMO/ca.pem" \
+  --ca-cert "$DEMO/certs/ca.pem" \
   --listen 127.0.0.1:18098
 ```
 
-4. 在浏览器打开 `http://127.0.0.1:18098`：
-   - 注册并登录 `alice`，确认顶部显示 `https://127.0.0.1:8443` 与同步目录 `$DEMO/mirror`。
-   - 先上传一个初始文件（或在另一终端用 `curl --cacert "$DEMO/ca.pem"` 上传 `lecture-notes.txt`），点击 **Pull Personal Dir** 完成首次拉取（`cursor=0->1`），左栏出现 `lecture-notes.txt`。
-   - 在另一终端通过 `PUT /api/v1/files/{id}/content`（带 `If-Match`）将远端文件更新为 v2，回到浏览器再次点击 **Pull Personal Dir**，验证增量拉取（`events=1, cursor=1->2, downloaded=1`）。
-   - 修改本地 `$DEMO/mirror/lecture-notes.txt` 为 v3，点击左栏 **Refresh** 后选中该文件，点击 **Push Selected File**，验证状态栏显示 `Push updated ... rev v2->v3 (cursor=2 preserved)`。
-   - 在另一终端再次更新远端文件为 v4，同时修改本地 `$DEMO/mirror/lecture-notes.txt` 为本地冲突内容；再次在浏览器点击 **Push Selected File**，验证状态栏提示 `Remote Version Conflict (HTTP 412)`，并核对本地编辑与远端 v4 均完整保留。
+```sh
+# 4. 终端 C：注册/登录 alice，并从样本目录上传初始文件（保持 $DEMO/mirror 为空）
+DEMO=$(cat /tmp/filedock-demo-root)
+BASE=https://127.0.0.1:8443/api/v1
+CA="$DEMO/certs/ca.pem"
+
+curl --cacert "$CA" -fsS -X POST "$BASE/auth/register" \
+  -H "Content-Type: application/json" \
+  -d '{"username":"alice","password":"alice-password"}' >/dev/null
+
+TOKEN_A=$(curl --cacert "$CA" -fsS -X POST "$BASE/auth/login" \
+  -H "Content-Type: application/json" \
+  -d '{"username":"alice","password":"alice-password"}' \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
+
+printf 'v1 initial lecture notes\n' > "$DEMO/samples/lecture-notes.txt"
+shasum -a 256 "$DEMO/samples/lecture-notes.txt"
+
+FILEDOCK_TOKEN="$TOKEN_A" go run ./cmd/filedock upload \
+  --server https://127.0.0.1:8443 \
+  --ca-cert "$CA" \
+  --file "$DEMO/samples/lecture-notes.txt"
+```
+
+5. **首次拉取（浏览器）**：打开 `http://127.0.0.1:18098`，使用 `alice` / `alice-password` 登录，确认顶部显示 `https://127.0.0.1:8443` 与同步目录 `$DEMO/mirror`。点击 **Pull Personal Dir**，验证状态栏提示首次拉取成功（`events=1, cursor=0->1, downloaded=1`），左栏出现 `lecture-notes.txt`。
+
+6. **另一端更新文件为 v2（终端 C，直接复制执行）**：查询文件 ID → 读取强 `ETag` → 携带 `If-Match` 更新内容 → 实际下载并核对 SHA-256：
+
+```sh
+# 获取 lecture-notes.txt 的文件 ID
+FILE_ID=$(curl --cacert "$CA" -fsS -H "Authorization: Bearer $TOKEN_A" "$BASE/files" \
+  | python3 -c 'import json,sys; items=json.load(sys.stdin); print(next(x["id"] for x in items if x["name"]=="lecture-notes.txt"))')
+echo "FILE_ID=$FILE_ID"
+
+# 读取当前强 ETag（保留双引号）
+ETAG_V1=$(curl --cacert "$CA" -fsSI -H "Authorization: Bearer $TOKEN_A" "$BASE/files/$FILE_ID/content" \
+  | awk 'BEGIN{IGNORECASE=1} /^etag:/ {sub(/\r$/, "", $2); print $2}')
+echo "ETAG_V1=$ETAG_V1"
+
+# 携带 If-Match 将远端更新为 v2
+printf 'v2 remote update from another device\n' > "$DEMO/samples/lecture-notes-v2.txt"
+curl --cacert "$CA" -fsS -X PUT \
+  -H "Authorization: Bearer $TOKEN_A" \
+  -H "If-Match: $ETAG_V1" \
+  --data-binary "@$DEMO/samples/lecture-notes-v2.txt" \
+  "$BASE/files/$FILE_ID/content"
+echo
+
+# 实际下载并核对 v2 SHA-256
+curl --cacert "$CA" -fsS -H "Authorization: Bearer $TOKEN_A" \
+  -o "$DEMO/samples/lecture-notes-v2-downloaded.txt" \
+  "$BASE/files/$FILE_ID/content"
+shasum -a 256 "$DEMO/samples/lecture-notes-v2.txt" "$DEMO/samples/lecture-notes-v2-downloaded.txt"
+```
+
+7. **增量拉取（浏览器）**：回到浏览器再次点击 **Pull Personal Dir**，验证状态栏显示 `events=1, cursor=1->2, downloaded=1`，核对本地 `$DEMO/mirror/lecture-notes.txt` 的 SHA-256 与 v2 一致。
+
+8. **本地编辑并推送 v3（验证 Push 不推进全局游标）**：
+
+```sh
+# 终端 C：修改镜像目录中的文件为 v3
+printf 'v3 local edit pushed via GUI\n' > "$DEMO/mirror/lecture-notes.txt"
+shasum -a 256 "$DEMO/mirror/lecture-notes.txt"
+```
+
+回到浏览器点击左栏 **Refresh**，选中 `lecture-notes.txt`，点击 **Push Selected File**，验证状态栏显示 `Push updated ... rev v2->v3 (cursor=2 preserved)`（全局拉取游标保持 `2` 不变）。
+
+9. **触发 HTTP 412 版本冲突并核对双边保留**：
+
+```sh
+# 终端 C：另一端读取最新 ETag 并更新远端为 v4
+ETAG_V3=$(curl --cacert "$CA" -fsSI -H "Authorization: Bearer $TOKEN_A" "$BASE/files/$FILE_ID/content" \
+  | awk 'BEGIN{IGNORECASE=1} /^etag:/ {sub(/\r$/, "", $2); print $2}')
+printf 'v4 remote winner from another device\n' > "$DEMO/samples/lecture-notes-v4.txt"
+curl --cacert "$CA" -fsS -X PUT \
+  -H "Authorization: Bearer $TOKEN_A" \
+  -H "If-Match: $ETAG_V3" \
+  --data-binary "@$DEMO/samples/lecture-notes-v4.txt" \
+  "$BASE/files/$FILE_ID/content"
+echo
+
+# 同时在本地镜像写入冲突内容（本地基线仍为 v3）
+printf 'v4 conflicting local edit\n' > "$DEMO/mirror/lecture-notes.txt"
+```
+
+回到浏览器选中 `lecture-notes.txt` 再次点击 **Push Selected File**，验证状态栏提示 `Remote Version Conflict (HTTP 412)`，随后在终端 C 核对本地冲突内容与远端 v4 均完整保留：
+
+```sh
+# 核对本地编辑未被覆盖，且远端 v4 未被覆盖
+cat "$DEMO/mirror/lecture-notes.txt"
+curl --cacert "$CA" -fsS -H "Authorization: Bearer $TOKEN_A" \
+  -o "$DEMO/samples/lecture-notes-v4-check.txt" \
+  "$BASE/files/$FILE_ID/content"
+cat "$DEMO/samples/lecture-notes-v4-check.txt"
+shasum -a 256 "$DEMO/samples/lecture-notes-v4.txt" "$DEMO/samples/lecture-notes-v4-check.txt"
+```
+
+##### PowerShell 启动与哈希核对命令
+
+在 Windows PowerShell 中，可用以下等价命令创建独立目录、启动加密 HTTPS 服务端/GUI 并核对 SHA-256：
+
+```powershell
+# 1. 创建本次演示的独立临时根目录（三个子目录分离）
+$DEMO = Join-Path $env:TEMP ("filedock-class-demo-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
+New-Item -ItemType Directory -Force -Path "$DEMO\data", "$DEMO\samples", "$DEMO\mirror", "$DEMO\certs", "$DEMO\secrets" | Out-Null
+Set-Content -Path (Join-Path $env:TEMP "filedock-demo-root.txt") -Value $DEMO -NoNewline
+
+# 生成密钥（权限需收紧为仅当前用户可读，避免其他用户访问）
+go run ./cmd/filedockd keygen --out "$DEMO\secrets\master.keyset.json"
+
+# 2. 终端 A：启动 HTTPS + 落盘加密服务端（证书生成同上 openssl 命令）
+$DEMO = Get-Content (Join-Path $env:TEMP "filedock-demo-root.txt")
+$env:FILEDOCK_ADDR = "127.0.0.1:8443"
+$env:FILEDOCK_DATA_DIR = "$DEMO\data"
+$env:FILEDOCK_TLS_CERT_FILE = "$DEMO\certs\srv.pem"
+$env:FILEDOCK_TLS_KEY_FILE = "$DEMO\certs\srv.key"
+$env:FILEDOCK_ENCRYPTION_KEY_FILE = "$DEMO\secrets\master.keyset.json"
+go run ./cmd/filedockd
+
+# 3. 终端 B：以空镜像目录启动 GUI
+$DEMO = Get-Content (Join-Path $env:TEMP "filedock-demo-root.txt")
+go run ./cmd/filedock gui `
+  --server https://127.0.0.1:8443 `
+  --local-dir "$DEMO\mirror" `
+  --ca-cert "$DEMO\certs\ca.pem" `
+  --listen 127.0.0.1:18098
+
+# 4. 核对本地镜像文件与下载样本的 SHA-256
+Get-FileHash -Algorithm SHA256 "$DEMO\mirror\lecture-notes.txt", "$DEMO\samples\lecture-notes-v2.txt"
+```
+
+#### 双机局域网演示步骤
+
+以下流程适用于两台位于同一局域网的主机：**机器 A**（服务端，假设局域网 IP 为 `192.168.1.10`，主机名为 `filedock-a.local`）与 **机器 B**（客户端）。若课堂现场网络受限或防火墙隔离，可改用“单机双客户端”（在同一台机器上使用两个不同的 `--local-dir` 和 `--listen` 端口分别启动两个 `filedock gui` 进程）作为备选流程；**双机演示结果以真实双机实测为准**。
+
+1. **机器 A：签发覆盖实际局域网 IP/主机名 SAN 的证书并启动服务端**
+
+```sh
+# 替换为机器 A 的真实局域网 IP（macOS 可用 ipconfig getifaddr en0，Linux 可用 hostname -I）
+LAN_IP="192.168.1.10"
+DEMO_A=$(mktemp -d /tmp/filedock-lan-a.XXXXXX)
+mkdir -p "$DEMO_A/data" "$DEMO_A/mirror-a" "$DEMO_A/certs" "$DEMO_A/secrets"
+
+# 生成落盘加密密钥
+go run ./cmd/filedockd keygen --out "$DEMO_A/secrets/master.keyset.json"
+
+# 生成本地测试 CA 与覆盖局域网 IP/主机名的服务端证书
+cat > "$DEMO_A/certs/ca.cnf" <<'EOF'
+[req]
+distinguished_name = dn
+x509_extensions = v3_ca
+prompt = no
+[dn]
+CN = FileDock-LAN-CA
+[v3_ca]
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,keyCertSign,cRLSign
+subjectKeyIdentifier = hash
+EOF
+openssl req -x509 -newkey rsa:2048 -nodes \
+  -keyout "$DEMO_A/certs/ca.key" -out "$DEMO_A/certs/ca.pem" \
+  -days 1 -config "$DEMO_A/certs/ca.cnf"
+openssl req -newkey rsa:2048 -nodes \
+  -keyout "$DEMO_A/certs/srv.key" -out "$DEMO_A/certs/srv.csr" -subj "/CN=$LAN_IP"
+printf 'subjectAltName=IP:%s,IP:127.0.0.1,DNS:localhost\nextendedKeyUsage=serverAuth\n' "$LAN_IP" > "$DEMO_A/certs/srv.ext"
+openssl x509 -req -in "$DEMO_A/certs/srv.csr" \
+  -CA "$DEMO_A/certs/ca.pem" -CAkey "$DEMO_A/certs/ca.key" -CAcreateserial \
+  -out "$DEMO_A/certs/srv.pem" -days 1 -extfile "$DEMO_A/certs/srv.ext"
+
+# 监听非回环地址（0.0.0.0:8443）时必须配置 TLS
+FILEDOCK_ADDR="0.0.0.0:8443" \
+FILEDOCK_DATA_DIR="$DEMO_A/data" \
+FILEDOCK_TLS_CERT_FILE="$DEMO_A/certs/srv.pem" \
+FILEDOCK_TLS_KEY_FILE="$DEMO_A/certs/srv.key" \
+FILEDOCK_ENCRYPTION_KEY_FILE="$DEMO_A/secrets/master.keyset.json" \
+go run ./cmd/filedockd
+```
+
+2. **分发 CA 公钥证书到机器 B**（仅复制 `ca.pem`，切勿复制 `ca.key`、`srv.key` 或 `master.keyset.json`），并在机器 A 与机器 B 各自启动本机回环 `filedock gui`：
+
+```sh
+# 机器 A（另开终端）：连接本机 HTTPS，使用独立镜像目录 mirror-a
+go run ./cmd/filedock gui \
+  --server "https://$LAN_IP:8443" \
+  --local-dir "$DEMO_A/mirror-a" \
+  --ca-cert "$DEMO_A/certs/ca.pem" \
+  --listen 127.0.0.1:18098
+```
+
+```sh
+# 机器 B：使用从机器 A 拷贝过来的 ca.pem，在本机回环地址启动 GUI 与独立镜像目录 mirror-b
+LAN_IP="192.168.1.10"
+DEMO_B=$(mktemp -d /tmp/filedock-lan-b.XXXXXX)
+mkdir -p "$DEMO_B/mirror-b"
+# 假设已将机器 A 的 ca.pem 拷贝到 "$DEMO_B/ca.pem"
+go run ./cmd/filedock gui \
+  --server "https://$LAN_IP:8443" \
+  --local-dir "$DEMO_B/mirror-b" \
+  --ca-cert "$DEMO_B/ca.pem" \
+  --listen 127.0.0.1:18098
+```
+
+3. **同账号跨机增量同步（`alice`）**：
+   - 在机器 A 与机器 B 的浏览器分别打开各自本机的 `http://127.0.0.1:18098`，使用同一测试账号 `alice` 登录。
+   - 机器 A 上传初始文件后，A 与 B 分别点击 **Pull Personal Dir** 完成首次同步。
+   - 在机器 A 修改 `$DEMO_A/mirror-a/<文件>`，点击左栏 **Refresh** 并点击 **Push Selected File** 推送新版本。
+   - 在机器 B 点击 **Pull Personal Dir** 增量拉取，并在两台机器分别运行 `shasum -a 256`（或 Windows PowerShell `Get-FileHash -Algorithm SHA256`）核对文件哈希完全一致。
+
+4. **双账号跨机只读共享与撤销（`alice` 与 `bob`）**：
+   - 在机器 A 的浏览器登录 `alice`，选中文件或目录点击 **Share** 共享给 `bob`。
+   - 在机器 B 的浏览器登录 `bob`，切换到 **Received Shares** 标签页，浏览共享内容并下载到机器 B 本地，核对 SHA-256 与机器 A 源文件一致。
+   - 在机器 A 点击撤销该共享；回到机器 B 刷新 **Received Shares** 或尝试再次下载，确认立即失效（返回 `404`）。
 
 ## 旧数据迁移与显式认领
 
