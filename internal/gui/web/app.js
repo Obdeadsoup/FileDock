@@ -4,6 +4,8 @@
   const state = {
     loggedIn: false,
     user: null,
+    authEpoch: 0,
+    syncBusy: false,
     localDir: '',
     localEntries: [],
     selectedLocal: null,
@@ -45,6 +47,18 @@
     const el = $('banner');
     el.textContent = msg;
     el.className = `banner ${type}`;
+  }
+
+  function setSyncStatus(msg, level = 'idle') {
+    const el = $('sync-status');
+    el.textContent = msg;
+    el.className = `sync-status ${level}`;
+  }
+
+  function setSyncBusy(busy) {
+    state.syncBusy = busy;
+    $('btn-sync-pull').disabled = busy;
+    $('btn-sync-push').disabled = busy;
   }
 
   async function api(method, path, body) {
@@ -163,6 +177,7 @@
     const st = await api('GET', '/api/gui/status');
     $('server-badge').textContent = st.server_url;
     $('local-root-hint').textContent = st.local_dir;
+    $('sync-dir-label').textContent = st.local_dir;
     state.loggedIn = !!st.logged_in;
     state.user = st.user || null;
     if (state.loggedIn && state.user) {
@@ -626,9 +641,11 @@
         username: $('auth-username').value.trim(),
         password: $('auth-password').value,
       });
+      state.authEpoch++;
       $('auth-password').value = '';
       state.remoteStack = [{ id: '', name: 'Remote Root' }];
       state.activeShare = null;
+      setSyncStatus('Idle — pull initializes mirror in --local-dir; push updates a tracked file via If-Match.', 'idle');
       await refreshStatus();
       await loadRemote();
       showBanner(`Logged in as ${state.user.username}`, 'success');
@@ -639,14 +656,105 @@
 
   $('btn-logout').onclick = async () => {
     try {
+      state.authEpoch++;
       await api('POST', '/api/gui/auth/logout');
       await refreshStatus();
       state.remoteStack = [{ id: '', name: 'Remote Root' }];
       state.activeShare = null;
+      setSyncStatus('Logged out.', 'idle');
       await loadRemote();
       showBanner('Logged out', 'info');
     } catch (e) {
       showBanner(`Logout failed: ${e.message}`, 'error');
+    }
+  };
+
+  // --- Manual Personal Directory Sync (Pull & Push) ---
+  function formatSyncErrorHint(err) {
+    const code = err.data?.code || '';
+    switch (code) {
+      case 'dir_not_empty':
+        return `Target sync directory is not empty and has no .filedock manifest. Restart GUI with an empty --local-dir. (${err.message})`;
+      case 'user_mismatch':
+        return `Account mismatch: this --local-dir is bound to a different user. Switch back to the bound account or use a separate --local-dir. (${err.message})`;
+      case 'local_conflict':
+        return `Local modification conflict: local file was modified or collides with unmanaged files. Local files were preserved. (${err.message})`;
+      case 'remote_version_conflict':
+        return `Remote Version Conflict (HTTP 412): server has a newer revision. Local edits were preserved; pull or resolve before pushing. (${err.message})`;
+      case 'untracked_file':
+        return `Selected file is not tracked in .filedock/state.json. Use "Upload →" or "Chunked Upload →" for new files. (${err.message})`;
+      case 'unauthorized':
+        return `Session expired or unauthorized. Please log in again. (${err.message})`;
+      default:
+        return err.message;
+    }
+  }
+
+  $('btn-sync-pull').onclick = async () => {
+    if (!state.loggedIn) return showBanner('Please login before pulling personal directory', 'error');
+    if (state.syncBusy) return;
+    const epoch = state.authEpoch;
+    setSyncBusy(true);
+    setSyncStatus('Pulling personal directory changes from server...', 'running');
+    try {
+      const res = await api('POST', '/api/gui/sync/pull', {});
+      if (epoch !== state.authEpoch) return;
+      const msg = `Pull completed: events=${res.events_applied}, cursor=${res.start_cursor}->${res.end_cursor}, downloaded=${res.downloaded}, reused=${res.reused}, deleted=${res.deleted}`;
+      setSyncStatus(msg, 'success');
+      showBanner(msg, 'success');
+      await loadLocal(state.localDir);
+      await loadRemote();
+    } catch (e) {
+      if (epoch !== state.authEpoch) return;
+      if (e.status === 401) {
+        await refreshStatus();
+        await loadRemote();
+      }
+      const hint = formatSyncErrorHint(e);
+      const level = (e.status === 409 || e.status === 412) ? 'warning' : 'error';
+      setSyncStatus(`Pull failed: ${hint}`, level);
+      showBanner(`Pull failed: ${hint}`, 'error');
+    } finally {
+      setSyncBusy(false);
+    }
+  };
+
+  $('btn-sync-push').onclick = async () => {
+    if (!state.loggedIn) return showBanner('Please login before pushing a file', 'error');
+    if (!state.selectedLocal || state.selectedLocal.is_dir) {
+      return showBanner('Select a tracked local file in the left pane to push', 'error');
+    }
+    if (state.syncBusy) return;
+    const epoch = state.authEpoch;
+    const relPath = state.selectedLocal.path;
+    setSyncBusy(true);
+    setSyncStatus(`Pushing tracked file "${relPath}" with If-Match...`, 'running');
+    try {
+      const res = await api('POST', '/api/gui/sync/push', { path: relPath });
+      if (epoch !== state.authEpoch) return;
+      if (res.status === 'unchanged') {
+        const msg = `Push skipped (unchanged): "${res.local_path}" matches baseline rev v${res.old_revision} (cursor=${res.cursor} unchanged)`;
+        setSyncStatus(msg, 'idle');
+        showBanner(msg, 'info');
+      } else {
+        const label = res.status === 'recovered' ? 'Push recovered' : 'Push updated';
+        const msg = `${label}: "${res.local_path}" rev v${res.old_revision}->v${res.new_revision} (cursor=${res.cursor} preserved, sha256=${res.sha256.slice(0, 12)}...)`;
+        setSyncStatus(msg, 'success');
+        showBanner(msg, 'success');
+        await loadRemote();
+      }
+    } catch (e) {
+      if (epoch !== state.authEpoch) return;
+      if (e.status === 401) {
+        await refreshStatus();
+        await loadRemote();
+      }
+      const hint = formatSyncErrorHint(e);
+      const level = (e.status === 409 || e.status === 412) ? 'warning' : 'error';
+      setSyncStatus(`Push conflict/failed: ${hint}`, level);
+      showBanner(`Push failed: ${hint}`, 'error');
+    } finally {
+      setSyncBusy(false);
     }
   };
 

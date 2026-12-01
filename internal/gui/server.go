@@ -225,6 +225,9 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/gui/transfer/jobs/{id}/cancel", s.protect(s.handleCancelUploadJob))
 	s.mux.Handle("POST /api/gui/transfer/download", s.protect(s.handleDownload))
 	s.mux.Handle("POST /api/gui/transfer/download-shared", s.protect(s.handleDownloadShared))
+
+	s.mux.Handle("POST /api/gui/sync/pull", s.protect(s.handleSyncPull))
+	s.mux.Handle("POST /api/gui/sync/push", s.protect(s.handleSyncPush))
 }
 
 func (s *Server) serveIndex(w http.ResponseWriter, r *http.Request) {
@@ -858,6 +861,132 @@ func (s *Server) handleDownloadShared(w http.ResponseWriter, r *http.Request, se
 		return
 	}
 	writeGUIJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleSyncPull(w http.ResponseWriter, r *http.Request, sess *guiSession) {
+	api, _, sentToken, sentGen, err := sess.remote.syncAPIWithGen()
+	if err != nil {
+		code, msg := formatStatusCode(err)
+		writeGUIError(w, code, msg)
+		return
+	}
+
+	res, err := syncclient.Pull(r.Context(), syncclient.Config{
+		ServerURL: s.serverURL,
+		Dir:       s.localDir,
+		API:       api,
+	})
+	if err != nil {
+		if errors.Is(err, syncclient.ErrUnauthorized) {
+			sess.remote.clearAuthIfMatching(sentToken, sentGen)
+		}
+		code, msg := formatStatusCode(err)
+		writeGUIJSON(w, code, map[string]any{
+			"error": msg,
+			"code":  classifySyncError(err),
+		})
+		return
+	}
+
+	writeGUIJSON(w, http.StatusOK, map[string]any{
+		"user_id":         res.UserID,
+		"local_dir":       s.localDir,
+		"start_cursor":    res.StartCursor,
+		"end_cursor":      res.EndCursor,
+		"events_applied":  res.EventsApplied,
+		"downloaded":      res.Downloaded,
+		"reused":          res.Reused,
+		"deleted":         res.Deleted,
+		"folders_created": res.FoldersCreated,
+		"folders_removed": res.FoldersRemoved,
+	})
+}
+
+func (s *Server) handleSyncPush(w http.ResponseWriter, r *http.Request, sess *guiSession) {
+	var req struct {
+		Path string `json:"path"`
+	}
+	if !decodeGUIJSON(w, r, &req) {
+		return
+	}
+	if _, err := normalizeLocalRelPath(req.Path, false); err != nil {
+		code, msg := formatStatusCode(err)
+		writeGUIJSON(w, code, map[string]any{
+			"error": msg,
+			"code":  "invalid_path",
+		})
+		return
+	}
+
+	api, _, sentToken, sentGen, err := sess.remote.syncAPIWithGen()
+	if err != nil {
+		code, msg := formatStatusCode(err)
+		writeGUIError(w, code, msg)
+		return
+	}
+
+	res, err := syncclient.Push(r.Context(), syncclient.PushConfig{
+		ServerURL: s.serverURL,
+		Dir:       s.localDir,
+		RelPath:   req.Path,
+		API:       api,
+	})
+	if err != nil {
+		if errors.Is(err, syncclient.ErrUnauthorized) {
+			sess.remote.clearAuthIfMatching(sentToken, sentGen)
+		}
+		code, msg := formatStatusCode(err)
+		writeGUIJSON(w, code, map[string]any{
+			"error": msg,
+			"code":  classifySyncError(err),
+		})
+		return
+	}
+
+	status := "pushed"
+	if res.Skipped {
+		status = "unchanged"
+	} else if res.Recovered {
+		status = "recovered"
+	}
+	writeGUIJSON(w, http.StatusOK, map[string]any{
+		"status":       status,
+		"user_id":      res.UserID,
+		"file_id":      res.FileID,
+		"local_path":   res.LocalPath,
+		"old_revision": res.OldRevision,
+		"new_revision": res.NewRevision,
+		"sha256":       res.SHA256,
+		"size":         res.Size,
+		"cursor":       res.Cursor,
+	})
+}
+
+func classifySyncError(err error) string {
+	switch {
+	case errors.Is(err, syncclient.ErrUnauthorized), errors.Is(err, ErrRemoteNotLoggedIn):
+		return "unauthorized"
+	case errors.Is(err, syncclient.ErrDirNotEmpty):
+		return "dir_not_empty"
+	case errors.Is(err, syncclient.ErrUserMismatch):
+		return "user_mismatch"
+	case errors.Is(err, syncclient.ErrServerMismatch):
+		return "server_mismatch"
+	case errors.Is(err, syncclient.ErrConflict):
+		return "local_conflict"
+	case errors.Is(err, syncclient.ErrNotInitialized):
+		return "not_initialized"
+	case errors.Is(err, syncclient.ErrUntrackedFile):
+		return "untracked_file"
+	case errors.Is(err, syncclient.ErrMissingBaseline):
+		return "missing_baseline"
+	case errors.Is(err, syncclient.ErrRemoteConflict), errors.Is(err, syncclient.ErrPreconditionFailed):
+		return "remote_version_conflict"
+	case errors.Is(err, syncclient.ErrRemoteDeleted):
+		return "remote_deleted"
+	default:
+		return "sync_error"
+	}
 }
 
 func decodeGUIJSON(w http.ResponseWriter, r *http.Request, dst any) bool {

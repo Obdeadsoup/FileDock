@@ -147,15 +147,20 @@ func (c *remoteClient) clearAuthIfMatching(sentToken string, sentGen uint64) {
 }
 
 func (c *remoteClient) syncAPI() (*syncclient.HTTPAPI, string, error) {
-	tok, user := c.currentAuth()
+	api, userID, _, _, err := c.syncAPIWithGen()
+	return api, userID, err
+}
+
+func (c *remoteClient) syncAPIWithGen() (*syncclient.HTTPAPI, string, string, uint64, error) {
+	tok, user, gen := c.currentAuthWithGen()
 	if tok == "" || user == nil {
-		return nil, "", ErrRemoteNotLoggedIn
+		return nil, "", "", 0, ErrRemoteNotLoggedIn
 	}
 	api, err := syncclient.NewHTTPAPI(c.baseURL, tok, c.httpClient)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", 0, err
 	}
-	return api, user.ID, nil
+	return api, user.ID, tok, gen, nil
 }
 
 func (c *remoteClient) doJSON(ctx context.Context, auth bool, method, endpoint string, body any, out any) (int, error) {
@@ -621,15 +626,27 @@ func formatStatusCode(err error) (int, string) {
 		return http.StatusUnauthorized, err.Error()
 	case errors.Is(err, ErrLocalPathForbidden):
 		return http.StatusForbidden, err.Error()
-	case errors.Is(err, ErrLocalNotFound):
+	case errors.Is(err, ErrLocalNotFound), errors.Is(err, syncclient.ErrRemoteDeleted):
 		return http.StatusNotFound, err.Error()
-	case errors.Is(err, ErrLocalConflict), errors.Is(err, syncclient.ErrServerConflict):
-		return http.StatusConflict, err.Error()
-	case errors.Is(err, syncclient.ErrPreconditionFailed):
+	case errors.Is(err, syncclient.ErrPreconditionFailed), errors.Is(err, syncclient.ErrRemoteConflict):
 		return http.StatusPreconditionFailed, err.Error()
+	case errors.Is(err, ErrLocalConflict),
+		errors.Is(err, syncclient.ErrServerConflict),
+		errors.Is(err, syncclient.ErrDirNotEmpty),
+		errors.Is(err, syncclient.ErrUserMismatch),
+		errors.Is(err, syncclient.ErrServerMismatch),
+		errors.Is(err, syncclient.ErrConflict),
+		errors.Is(err, syncclient.ErrNotInitialized),
+		errors.Is(err, syncclient.ErrMissingBaseline):
+		return http.StatusConflict, err.Error()
 	case errors.Is(err, syncclient.ErrPayloadTooLarge):
 		return http.StatusRequestEntityTooLarge, err.Error()
-	case errors.Is(err, ErrLocalInvalidName), errors.Is(err, ErrLocalHashMismatch), errors.Is(err, syncclient.ErrUploadSourceMismatch):
+	case errors.Is(err, ErrLocalInvalidName),
+		errors.Is(err, ErrLocalHashMismatch),
+		errors.Is(err, syncclient.ErrUploadSourceMismatch),
+		errors.Is(err, syncclient.ErrUntrackedFile),
+		errors.Is(err, syncclient.ErrInvalidPushPath),
+		errors.Is(err, syncclient.ErrHashMismatch):
 		return http.StatusBadRequest, err.Error()
 	default:
 		return http.StatusBadGateway, err.Error()

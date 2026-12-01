@@ -13,6 +13,12 @@ var (
 	dirLocks   = make(map[string]*sync.Mutex)
 )
 
+// LockDir acquires an in-process exclusive mutex for dir so concurrent operations
+// (such as Pull, Push, and GUI local writes) on the same mirror directory serialize cleanly.
+func LockDir(dir string) func() {
+	return lockDirInProcess(dir)
+}
+
 func lockDirInProcess(dir string) func() {
 	abs, err := filepath.Abs(dir)
 	if err != nil {

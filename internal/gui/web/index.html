@@ -27,6 +27,20 @@
 
   <div id="banner" class="banner hidden" role="status"></div>
 
+  <!-- Personal Directory Manual Sync Bar -->
+  <section class="sync-bar" id="sync-bar">
+    <div class="sync-info">
+      <strong>Personal Sync</strong>
+      <span class="muted">Sync Dir:</span>
+      <code id="sync-dir-label" class="sync-dir-code"></code>
+    </div>
+    <div class="sync-actions">
+      <button id="btn-sync-pull" class="btn sm primary">Pull Personal Dir</button>
+      <button id="btn-sync-push" class="btn sm">Push Selected File</button>
+    </div>
+    <div id="sync-status" class="sync-status idle" role="status">Idle — pull initializes mirror in --local-dir; push updates a tracked file via If-Match.</div>
+  </section>
+
   <main class="workspace">
     <!-- Left Pane: Local Directory -->
     <section class="pane" id="local-pane">

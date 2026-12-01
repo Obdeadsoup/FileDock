@@ -388,6 +388,52 @@ go run ./cmd/filedock gui \
 
 - **安全边界**：远端 Bearer 令牌仅保存在本机 Go 进程内存中，不向浏览器暴露；所有本地 `/api/gui/...` 接口均校验 `HttpOnly` 本地会话 Cookie、`X-FileDock-GUI-Token` 头与同源 `Origin`/`Sec-Fetch-Site`；本地目录通过 `os.Root` 严格限制在 `--local-dir` 内，隐藏并禁止访问/删除 `.filedock` 同步状态目录。
 - **双栏功能**：左栏浏览与管理本机目录，右栏支持远程个人文件（面包屑导航、名称/大小搜索、建目录、改名、移动、分享、带确认框删除、`If-Match` 内容替换及 412 冲突提示）与只读的 **Received Shares** 标签页；下载先写临时文件并校验 SHA-256，同名时弹出覆盖/改名/取消选择框；支持普通上传与带进度、会话 ID、中断/恢复的分块断点续传。
+- **手动个人目录同步**：顶部同步栏明确展示固定同步目录 `--local-dir`，提供 **Pull Personal Dir**（复用 `syncclient.Pull`，首次接管空目录、非空未初始化目录拒绝并提示换目录、增量拉取后刷新左栏并显示事件数与游标变化）与 **Push Selected File**（复用 `syncclient.Push`，仅推送 `.filedock/state.json` 已跟踪普通文件、携带强 `ETag`/`If-Match`、成功后保持全局拉取游标不变、冲突时返回 412 并保留本地与远端内容）。
+
+#### 课堂演示流程（HTTPS + 双栏 GUI 手动同步与版本冲突）
+
+下面步骤可在单机完整复现“本地测试 CA 启动 HTTPS → 登录 → 上传 → 另一端改动 → GUI 增量拉取 → 本地编辑 → GUI 推送 → 触发 412 版本冲突并核对双边保留”：
+
+```sh
+# 1. 准备临时目录并生成本地测试 CA 与服务器证书
+DEMO=/tmp/filedock-class-demo
+rm -rf "$DEMO" && mkdir -p "$DEMO/data" "$DEMO/mirror"
+cat > "$DEMO/ca.cnf" <<'EOF'
+[req]
+distinguished_name = dn
+x509_extensions = v3_ca
+prompt = no
+[dn]
+CN = FileDock-Demo-CA
+[v3_ca]
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,keyCertSign,cRLSign
+subjectKeyIdentifier = hash
+EOF
+openssl req -x509 -newkey rsa:2048 -nodes -keyout "$DEMO/ca.key" -out "$DEMO/ca.pem" -days 1 -config "$DEMO/ca.cnf"
+openssl req -newkey rsa:2048 -nodes -keyout "$DEMO/srv.key" -out "$DEMO/srv.csr" -subj "/CN=localhost"
+printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > "$DEMO/srv.ext"
+openssl x509 -req -in "$DEMO/srv.csr" -CA "$DEMO/ca.pem" -CAkey "$DEMO/ca.key" -CAcreateserial -out "$DEMO/srv.pem" -days 1 -extfile "$DEMO/srv.ext"
+
+# 2. 终端 A：启动 HTTPS 服务端
+FILEDOCK_ADDR=127.0.0.1:8443 FILEDOCK_DATA_DIR="$DEMO/data" \
+  FILEDOCK_TLS_CERT_FILE="$DEMO/srv.pem" FILEDOCK_TLS_KEY_FILE="$DEMO/srv.key" \
+  go run ./cmd/filedockd
+
+# 3. 终端 B：使用独立空目录启动 GUI（加载本地测试 CA）
+go run ./cmd/filedock gui \
+  --server https://127.0.0.1:8443 \
+  --local-dir "$DEMO/mirror" \
+  --ca-cert "$DEMO/ca.pem" \
+  --listen 127.0.0.1:18098
+```
+
+4. 在浏览器打开 `http://127.0.0.1:18098`：
+   - 注册并登录 `alice`，确认顶部显示 `https://127.0.0.1:8443` 与同步目录 `$DEMO/mirror`。
+   - 先上传一个初始文件（或在另一终端用 `curl --cacert "$DEMO/ca.pem"` 上传 `lecture-notes.txt`），点击 **Pull Personal Dir** 完成首次拉取（`cursor=0->1`），左栏出现 `lecture-notes.txt`。
+   - 在另一终端通过 `PUT /api/v1/files/{id}/content`（带 `If-Match`）将远端文件更新为 v2，回到浏览器再次点击 **Pull Personal Dir**，验证增量拉取（`events=1, cursor=1->2, downloaded=1`）。
+   - 修改本地 `$DEMO/mirror/lecture-notes.txt` 为 v3，点击左栏 **Refresh** 后选中该文件，点击 **Push Selected File**，验证状态栏显示 `Push updated ... rev v2->v3 (cursor=2 preserved)`。
+   - 在另一终端再次更新远端文件为 v4，同时修改本地 `$DEMO/mirror/lecture-notes.txt` 为本地冲突内容；再次在浏览器点击 **Push Selected File**，验证状态栏提示 `Remote Version Conflict (HTTP 412)`，并核对本地编辑与远端 v4 均完整保留。
 
 ## 旧数据迁移与显式认领
 

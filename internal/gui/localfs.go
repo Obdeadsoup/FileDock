@@ -13,6 +13,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"example.com/filedock/internal/syncclient"
 )
 
 const (
@@ -250,6 +252,9 @@ func mkdirLocal(localDir, parentRel, name string) (string, error) {
 		return "", ErrLocalPathForbidden
 	}
 
+	unlock := syncclient.LockDir(localDir)
+	defer unlock()
+
 	root, err := openLocalRoot(localDir)
 	if err != nil {
 		return "", err
@@ -286,6 +291,9 @@ func renameOrMoveLocal(localDir, srcRel, dstDirRel, newName string) (string, err
 		return dst, nil
 	}
 
+	unlock := syncclient.LockDir(localDir)
+	defer unlock()
+
 	root, err := openLocalRoot(localDir)
 	if err != nil {
 		return "", err
@@ -316,6 +324,9 @@ func deleteLocal(localDir, targetRel string) error {
 	if err != nil {
 		return err
 	}
+	unlock := syncclient.LockDir(localDir)
+	defer unlock()
+
 	root, err := openLocalRoot(localDir)
 	if err != nil {
 		return err
@@ -475,7 +486,9 @@ func downloadStreamToLocal(
 		beforePublish()
 	}
 
+	unlockPublish := syncclient.LockDir(localDir)
 	finalPath, conflict, pubErr := publishDownloadedFile(root, tmpPath, dirRel, validName, conflictPolicy)
+	unlockPublish()
 	if conflict != nil {
 		return LocalDownloadResult{}, conflict, ErrLocalConflict
 	}
